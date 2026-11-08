@@ -14,6 +14,76 @@ const BACKGROUND: Color32 = Color32::from_rgb(38, 40, 44);
 const GRID_COLOR: [f32; 3] = [0.34, 0.36, 0.40];
 const FALLBACK_COLOR: [f32; 3] = [0.42, 0.50, 0.34];
 
+/// Wiersze macierzy obrotu świat → kamera (układ lewoskrętny, Y w górę).
+pub(crate) fn view_rotation(yaw: f32, pitch: f32) -> [[f32; 3]; 3] {
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    [[cy, 0.0, sy], [-sy * sp, cp, cy * sp], [-sy * cp, -sp, cy * cp]]
+}
+
+/// Macierz widoku i rzutowania perspektywicznego (kolumnami) dla kamery orbitalnej.
+pub(crate) fn view_projection(
+    r: [[f32; 3]; 3],
+    target: [f32; 3],
+    distance: f32,
+    fov_y_deg: f32,
+    aspect: f32,
+    near: f32,
+    far: f32,
+) -> [f32; 16] {
+    let translate: [f32; 3] =
+        std::array::from_fn(|i| -(r[i][0] * target[0] + r[i][1] * target[1] + r[i][2] * target[2]));
+    let f = 1.0 / (fov_y_deg.to_radians() * 0.5).tan();
+    let (a, b) = ((far + near) / (far - near), -2.0 * far * near / (far - near));
+    let (tx, ty, tz) = (translate[0], translate[1], translate[2] + distance);
+    // kolumnami: x' = f/aspect * xv, y' = f * yv, z' = a*zv + b, w' = zv
+    let fx = f / aspect;
+    [
+        fx * r[0][0], f * r[1][0], a * r[2][0], r[2][0],
+        fx * r[0][1], f * r[1][1], a * r[2][1], r[2][1],
+        fx * r[0][2], f * r[1][2], a * r[2][2], r[2][2],
+        fx * tx, f * ty, a * tz + b, tz,
+    ]
+}
+
+/// Kompiluje i linkuje program GLSL (nagłówek wersji dobierany do kontekstu).
+pub(crate) unsafe fn build_program(
+    gl: &glow::Context,
+    vertex: &str,
+    fragment: &str,
+) -> Result<glow::Program, String> {
+    use glow::HasContext as _;
+    let version = egui_glow::ShaderVersion::get(gl);
+    if !version.is_new_shader_interface() {
+        return Err("Podgląd 3D wymaga OpenGL 3.0 lub nowszego".into());
+    }
+    let header = format!(
+        "{}\n#ifdef GL_ES\nprecision highp float;\nprecision highp sampler2DArray;\n#endif\n",
+        version.version_declaration()
+    );
+    let program = gl.create_program()?;
+    let mut shaders = Vec::new();
+    for (kind, source) in [(glow::VERTEX_SHADER, vertex), (glow::FRAGMENT_SHADER, fragment)] {
+        let shader = gl.create_shader(kind)?;
+        gl.shader_source(shader, &format!("{header}{source}"));
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            return Err(gl.get_shader_info_log(shader));
+        }
+        gl.attach_shader(program, shader);
+        shaders.push(shader);
+    }
+    gl.link_program(program);
+    if !gl.get_program_link_status(program) {
+        return Err(gl.get_program_info_log(program));
+    }
+    for s in shaders {
+        gl.detach_shader(program, s);
+        gl.delete_shader(s);
+    }
+    Ok(program)
+}
+
 /// Orbitalna kamera wokół środka modelu. Układ modelu jest lewoskrętny (Y w górę).
 #[derive(Clone, Copy, Debug)]
 struct Camera {
@@ -36,31 +106,14 @@ impl Camera {
         }
     }
 
-    /// Wiersze macierzy obrotu świat → kamera.
     fn rotation(&self) -> [[f32; 3]; 3] {
-        let (sy, cy) = self.yaw.sin_cos();
-        let (sp, cp) = self.pitch.sin_cos();
-        [[cy, 0.0, sy], [-sy * sp, cp, cy * sp], [-sy * cp, -sp, cy * cp]]
+        view_rotation(self.yaw, self.pitch)
     }
 
     fn view_projection(&self, aspect: f32) -> [f32; 16] {
-        let r = self.rotation();
-        let translate: [f32; 3] = std::array::from_fn(|i| {
-            -(r[i][0] * self.target[0] + r[i][1] * self.target[1] + r[i][2] * self.target[2])
-        });
-        let f = 1.0 / (FOV_Y_DEG.to_radians() * 0.5).tan();
         let near = (self.distance - self.radius * 2.0).max(self.radius * 0.02);
         let far = self.distance + self.radius * 4.0;
-        let (a, b) = ((far + near) / (far - near), -2.0 * far * near / (far - near));
-        let (tx, ty, tz) = (translate[0], translate[1], translate[2] + self.distance);
-        // kolumnami: x' = f/aspect * xv, y' = f * yv, z' = a*zv + b, w' = zv
-        let fx = f / aspect;
-        [
-            fx * r[0][0], f * r[1][0], a * r[2][0], r[2][0],
-            fx * r[0][1], f * r[1][1], a * r[2][1], r[2][1],
-            fx * r[0][2], f * r[1][2], a * r[2][2], r[2][2],
-            fx * tx, f * ty, a * tz + b, tz,
-        ]
+        view_projection(self.rotation(), self.target, self.distance, FOV_Y_DEG, aspect, near, far)
     }
 
     fn orbit(&mut self, delta: Vec2) {
@@ -146,7 +199,7 @@ void main() {
 }
 "#;
 
-fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
+pub(crate) fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
     // SAFETY: `T` to dane POD (`Vertex` ma repr(C), reszta to liczby), a wycinek bajtów
     // obejmuje dokładnie tę samą pamięć i jest tylko do odczytu.
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
@@ -178,41 +231,10 @@ fn grid_vertices(mesh: &ModelMesh) -> Vec<Vertex> {
 
 impl Gpu {
     unsafe fn program(&mut self, gl: &glow::Context) -> Result<glow::Program, String> {
-        use glow::HasContext as _;
         if let Some(p) = self.program {
             return Ok(p);
         }
-        let version = egui_glow::ShaderVersion::get(gl);
-        if !version.is_new_shader_interface() {
-            return Err("Podgląd 3D wymaga OpenGL 3.0 lub nowszego".into());
-        }
-        let header = format!(
-            "{}\n#ifdef GL_ES\nprecision highp float;\n#endif\n",
-            version.version_declaration()
-        );
-        let program = gl.create_program()?;
-        let mut shaders = Vec::new();
-        for (kind, source) in [
-            (glow::VERTEX_SHADER, VERTEX_SHADER),
-            (glow::FRAGMENT_SHADER, FRAGMENT_SHADER),
-        ] {
-            let shader = gl.create_shader(kind)?;
-            gl.shader_source(shader, &format!("{header}{source}"));
-            gl.compile_shader(shader);
-            if !gl.get_shader_compile_status(shader) {
-                return Err(gl.get_shader_info_log(shader));
-            }
-            gl.attach_shader(program, shader);
-            shaders.push(shader);
-        }
-        gl.link_program(program);
-        if !gl.get_program_link_status(program) {
-            return Err(gl.get_program_info_log(program));
-        }
-        for s in shaders {
-            gl.detach_shader(program, s);
-            gl.delete_shader(s);
-        }
+        let program = build_program(gl, VERTEX_SHADER, FRAGMENT_SHADER)?;
         self.program = Some(program);
         Ok(program)
     }

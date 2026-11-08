@@ -19,6 +19,7 @@ use forest_core::scatter::{generate, GenStats, PlacedObject};
 use forest_core::user_presets::{UserPreset, UserPresetLibrary, DEFAULT_PRESETS_FILE};
 mod asset_library;
 pub mod i18n;
+mod map3d;
 mod preview3d;
 mod update;
 use i18n::{tr, tf, Lang};
@@ -173,6 +174,9 @@ struct ForestApp {
 
     library: asset_library::AssetLibrary,
     updater: update::Updater,
+    /// Mapa w widoku 3D zamiast 2D.
+    view_3d: bool,
+    map3d: map3d::Map3d,
     /// Upuszczenia wykonywane po narysowaniu paneli (mogą dopisać gatunek do projektu).
     plant_drops: Vec<(PlantDropTarget, Arc<asset_library::PlantDrag>)>,
 }
@@ -250,6 +254,8 @@ impl ForestApp {
             gen_order_drag: None,
             library: Default::default(),
             updater: Default::default(),
+            view_3d: false,
+            map3d: Default::default(),
             plant_drops: Vec::new(),
         }
     }
@@ -878,6 +884,26 @@ impl ForestApp {
             Ok(n) => self.info = Some(format!("Zapisano warstwę drzew z kolorami warstw ({n} obiektów, {res} px).")),
             Err(e) => self.error = Some(e),
         }
+    }
+
+    fn ui_map3d(&mut self, ui: &mut egui::Ui) {
+        // Te same przełączniki co na mapie 2D: podkład ma pierwszeństwo przed maską.
+        let image = self
+            .sat_image
+            .as_ref()
+            .filter(|_| self.show_sat)
+            .or(self.mask.as_ref().filter(|_| self.show_mask));
+        self.map3d.show(
+            ui,
+            self.lang,
+            map3d::Inputs {
+                project: &self.project,
+                objects: &self.objects,
+                heightmap: self.heightmap.as_ref(),
+                image,
+                show_objects: self.show_trees,
+            },
+        );
     }
 
     fn ui_asset_library(&mut self, ctx: &egui::Context) {
@@ -2839,7 +2865,11 @@ impl eframe::App for ForestApp {
         self.ui_drawing_bar(ctx);
         self.ui_asset_library(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            self.ui_canvas(ui);
+            if self.view_3d {
+                self.ui_map3d(ui);
+            } else {
+                self.ui_canvas(ui);
+            }
         });
         self.apply_plant_drops();
         self.updater.window(ctx, lang);
@@ -3085,6 +3115,13 @@ impl ForestApp {
                     }
                 }
                 ui.separator();
+                if ui
+                    .selectable_label(self.view_3d, tr(lang, "Widok 3D"))
+                    .on_hover_text(tr(lang, "Teren z wygenerowanymi obiektami"))
+                    .clicked()
+                {
+                    self.view_3d = !self.view_3d;
+                }
                 if ui
                     .selectable_label(self.library.open, tr(lang, "Biblioteka assetów"))
                     .on_hover_text(tr(lang, "Modele roślin z miniaturami i podglądem 3D"))

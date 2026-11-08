@@ -88,11 +88,22 @@ fn texture_path(root: &Path, name: &str) -> Option<std::path::PathBuf> {
 /// Wczytuje najdokładniejszy LOD graficzny modelu ODOL. Tekstury są dekodowane
 /// z mipmapy nie większej niż `max_texture` i szukane względem `root` (dysk P:\).
 pub fn load_model(path: &Path, root: &Path, max_texture: u32) -> Result<ModelMesh, String> {
+    load_model_lod(path, root, max_texture, 0)
+}
+
+/// Jak `load_model`, ale z LOD-em graficznym o numerze `lod` (0 = najdokładniejszy).
+/// Gdy modelu nie ma tylu LOD-ów, używa najdokładniejszego.
+pub fn load_model_lod(
+    path: &Path,
+    root: &Path,
+    max_texture: u32,
+    lod: usize,
+) -> Result<ModelMesh, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if let Some(msg) = describe_format_error(&bytes) {
         return Err(msg);
     }
-    let mut lods = odol::read(&bytes, |i, _| i == 0)
+    let mut lods = odol::read(&bytes, |i, resolution| i == 0 || (i == lod && resolution < 1000.0))
         .map_err(|e| format!("{}: {e:#}", path.display()))?;
     let lod = lods.pop().ok_or("Model nie ma LOD-ów")?;
     if lod.resolution >= 1000.0 {
@@ -284,16 +295,34 @@ const FOLIAGE_TARGET_BRIGHTNESS: f32 = 100.0;
 const FOLIAGE_MAX_GAIN: f32 = 5.0;
 const BLEED_PASSES: usize = 4;
 
-/// Renderuje miniaturę RGBA `size`×`size` z przezroczystym tłem.
+/// Dopasowanie modelu do kadru renderu (w jednostkach modelu).
+#[derive(Clone, Copy, Debug)]
+pub struct ViewFit {
+    /// Długość boku całego obrazu.
+    pub world_size: f32,
+    /// Punkt modelu (x, y w układzie widoku) leżący w środku obrazu.
+    pub center: [f32; 2],
+}
+
+/// Renderuje miniaturę RGBA `size`×`size` z przezroczystym tłem: ujęcie 3/4 lekko z góry.
 pub fn render_thumbnail(mesh: &ModelMesh, size: u32) -> Vec<u8> {
+    render_view(mesh, size, 35f32.to_radians(), 8f32.to_radians()).0
+}
+
+/// Renderuje widok z boku do billboardu oraz jego dopasowanie do wymiarów modelu.
+pub fn render_impostor(mesh: &ModelMesh, size: u32) -> (Vec<u8>, ViewFit) {
+    render_view(mesh, size, 0.0, 0.0)
+}
+
+fn render_view(mesh: &ModelMesh, size: u32, yaw: f32, pitch: f32) -> (Vec<u8>, ViewFit) {
     let out_size = size as usize;
     let s = out_size * SUPERSAMPLE;
     let mut color = vec![[0u8; 4]; s * s];
     let mut depth = vec![f32::INFINITY; s * s];
 
-    // Ujęcie 3/4 lekko z góry, projekcja ortogonalna dopasowana do obrysu.
-    let (sy, cy) = 35f32.to_radians().sin_cos();
-    let (sp, cp) = 8f32.to_radians().sin_cos();
+    // Projekcja ortogonalna dopasowana do obrysu modelu.
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
     let view = |p: [f32; 3]| -> [f32; 3] {
         let x = p[0] * cy + p[2] * sy;
         let z = -p[0] * sy + p[2] * cy;
@@ -413,7 +442,7 @@ pub fn render_thumbnail(mesh: &ModelMesh, size: u32) -> Vec<u8> {
             }
         }
     }
-    rgba
+    (rgba, ViewFit { world_size: s as f32 / scale, center: [cx, cy_screen] })
 }
 
 #[cfg(test)]
@@ -444,6 +473,15 @@ mod tests {
         assert_eq!(alpha(32, 32), 255, "środek modelu");
         assert_eq!(alpha(1, 32), 0, "tło obok wąskiego modelu");
         assert!(alpha(32, 4) > 0, "model wypełnia wysokość kadru");
+    }
+
+    #[test]
+    fn impostor_reports_how_the_model_fits_the_image() {
+        let mesh = quad_mesh(); // x -1..1, y 0..4
+        let (rgba, fit) = render_impostor(&mesh, 64);
+        assert_eq!(rgba.len(), 64 * 64 * 4);
+        assert!((fit.world_size - 4.0 / 0.94).abs() < 1e-3, "{fit:?}");
+        assert!((fit.center[1] - 2.0).abs() < 1e-3, "{fit:?}");
     }
 
     #[test]

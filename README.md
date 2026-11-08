@@ -107,6 +107,13 @@ as JSON, while **Areas** can be exported as GeoJSON. Import `layers.cfg` in
 the **Layers** panel, assign layers to species or species groups, and use
 **Export PNG (layers)** for a tree image colored with those layers.
 
+**3D view** in the toolbar shows the map as terrain from the ASC heightmap, with
+the satellite image or mask on it and the generated objects standing on the
+terrain. Objects near the camera are real ODOL models; farther ones are
+billboards that thin out with distance. Drag with the left button to orbit, with
+the right or middle button to pan, scroll to zoom, and double click to see the
+whole map. Object pitch and roll are not shown.
+
 On the map, scroll to zoom around the cursor, drag to pan, and use **Fit
 view** or double click to reset the view. Draw polygons with left clicks;
 Enter or double click finishes, Esc cancels, and Backspace removes the last
