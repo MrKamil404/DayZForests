@@ -49,11 +49,13 @@ input paths are relative to it. To regenerate the sample assets, run
 ## GUI workflow
 
 1. **Set up the map.** Under **Files**, load a PNG, BMP, or TGA mask whose
-   colors represent forest zones. A mask is optional if you use polygons
-   instead. Set the square map size and Terrain Builder easting/northing
+   colors represent forest zones. The mask must be square, like the map. A
+   mask is optional if you use polygons instead. Set the square map size and
+   Terrain Builder easting/northing
    offsets under **Parameters**. The defaults are 15,360 m, 200,000, and 0.
 2. **Add optional inputs.** Load an ASC heightmap for altitude/slope filters
-   and absolute elevation, a GeoJSON file of exclusion polygons, and a
+   and absolute elevation (both altitude limits and absolute elevation
+   require it), a GeoJSON file of exclusion polygons, and a
    satellite image (PNG/JPG) as a visual reference. The satellite image can
    also supply sampled colors for area or preset filters.
 3. **Configure generation sources.** Add mask colors as **Forest zones** and

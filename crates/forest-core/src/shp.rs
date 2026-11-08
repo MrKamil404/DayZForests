@@ -5,7 +5,8 @@
 //! offset easting można znormalizować metodą `normalize_easting`.
 //! Atrybuty z `.dbf` NIE są importowane — tylko geometria.
 
-use crate::geojson::{normalize_polygons_easting, Polygon};
+use crate::geojson::{normalize_polygons_easting, ring_contains, Polygon};
+use crate::scatter::{bbox_of, polygon_area_m2};
 use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
@@ -50,9 +51,7 @@ impl ShapefileData {
             if end > bytes.len() {
                 return Err("Shapefile: rekord wykracza poza plik".into());
             }
-            if let Some(poly) = parse_record(&bytes[start..end])? {
-                out.polygons.push(poly);
-            }
+            out.polygons.extend(parse_record(&bytes[start..end])?);
             off = end;
         }
 
@@ -78,19 +77,59 @@ impl ShapefileData {
     }
 }
 
-fn parse_record(content: &[u8]) -> Result<Option<Polygon>, String> {
+fn parse_record(content: &[u8]) -> Result<Vec<Polygon>, String> {
     if content.len() < 4 {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let shape_type = read_i32_le(content, 0)?;
     match shape_type {
-        0 => Ok(None), // Null Shape
         5 | 15 | 25 => parse_polygon(content, 4),
-        _ => Ok(None), // punkty/linię/inne pomijamy
+        _ => Ok(Vec::new()), // Null Shape, punkty, linie — pomijamy
     }
 }
 
-fn parse_polygon(content: &[u8], mut off: usize) -> Result<Option<Polygon>, String> {
+/// Czy pierścień `inner` leży w `outer`. Liczy większość wierzchołków, bo
+/// pierścienie Shapefile mogą stykać się pojedynczymi punktami.
+fn ring_inside(inner: &[[f64; 2]], outer: &[[f64; 2]]) -> bool {
+    let (ix0, iy0, ix1, iy1) = bbox_of(inner);
+    let (ox0, oy0, ox1, oy1) = bbox_of(outer);
+    if ix0 < ox0 || iy0 < oy0 || ix1 > ox1 || iy1 > oy1 {
+        return false;
+    }
+    let hits = inner
+        .iter()
+        .filter(|p| ring_contains(outer, p[0], p[1]))
+        .count();
+    hits * 2 > inner.len()
+}
+
+/// Dzieli części rekordu na poligony na podstawie zagnieżdżenia: nieparzysta
+/// głębokość to dziura, parzysta to osobny obrys. Rekord może mieć wiele
+/// rozłącznych obrysów, a orientacja pierścieni w plikach bywa niepoprawna.
+fn rings_to_polygons(mut rings: Vec<Vec<[f64; 2]>>) -> Vec<Polygon> {
+    rings.sort_by(|a, b| polygon_area_m2(b).total_cmp(&polygon_area_m2(a)));
+    let mut polygons: Vec<Polygon> = Vec::new();
+    // dla każdego przetworzonego pierścienia: indeks jego poligonu
+    let mut owner: Vec<usize> = Vec::with_capacity(rings.len());
+    for (i, ring) in rings.iter().enumerate() {
+        let containers: Vec<usize> = (0..i).filter(|&j| ring_inside(ring, &rings[j])).collect();
+        match containers.last() {
+            // sortowanie malejąco po polu: ostatni kontener jest najbliższy
+            Some(&closest) if containers.len() % 2 == 1 => {
+                let poly = owner[closest];
+                polygons[poly].rings.push(ring.clone());
+                owner.push(poly);
+            }
+            _ => {
+                owner.push(polygons.len());
+                polygons.push(Polygon { rings: vec![ring.clone()] });
+            }
+        }
+    }
+    polygons
+}
+
+fn parse_polygon(content: &[u8], mut off: usize) -> Result<Vec<Polygon>, String> {
     // box: 4 × f64 (32 B) — pomijamy
     off += 32;
     let num_parts = read_i32_le(content, off)? as usize;
@@ -98,7 +137,7 @@ fn parse_polygon(content: &[u8], mut off: usize) -> Result<Option<Polygon>, Stri
     off += 8;
 
     if num_parts == 0 || num_points == 0 {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     if num_parts > 1_000_000 || num_points > 1_000_000 {
         return Err("Shapefile: podejrzanie dużo części/punktów".into());
@@ -118,7 +157,6 @@ fn parse_polygon(content: &[u8], mut off: usize) -> Result<Option<Polygon>, Stri
         points.push([x, y]);
     }
 
-    // część 0 = obrys, kolejne = dziury
     let mut rings = Vec::with_capacity(num_parts);
     for (i, &p_start) in parts.iter().enumerate() {
         let p_end = if i + 1 < num_parts {
@@ -135,11 +173,7 @@ fn parse_polygon(content: &[u8], mut off: usize) -> Result<Option<Polygon>, Stri
         }
     }
 
-    if rings.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(Polygon { rings }))
-    }
+    Ok(rings_to_polygons(rings))
 }
 
 fn read_i32_be(b: &[u8], off: usize) -> Result<i32, String> {
@@ -243,6 +277,44 @@ mod tests {
         // dziura jest wykluczona
         assert!(crate::geojson::point_in_polygon(&shp.polygons[0], 10.0, 10.0));
         assert!(!crate::geojson::point_in_polygon(&shp.polygons[0], 50.0, 50.0));
+    }
+
+    fn square(a: f64, b: f64) -> Vec<[f64; 2]> {
+        vec![[a, a], [b, a], [b, b], [a, b], [a, a]]
+    }
+
+    #[test]
+    fn disjoint_parts_become_separate_polygons() {
+        let bytes = build_shp(&[polygon_record(&[square(0.0, 10.0), square(100.0, 120.0)])]);
+        let shp = ShapefileData::parse(&bytes).unwrap();
+        assert_eq!(shp.polygons.len(), 2);
+        assert!(shp.polygons.iter().all(|p| p.rings.len() == 1));
+        let inside = |x, y| {
+            shp.polygons
+                .iter()
+                .any(|p| crate::geojson::point_in_polygon(p, x, y))
+        };
+        assert!(inside(5.0, 5.0));
+        assert!(inside(110.0, 110.0));
+    }
+
+    #[test]
+    fn hole_listed_before_outer_and_island_inside_hole() {
+        let bytes = build_shp(&[polygon_record(&[
+            square(40.0, 60.0),  // dziura zapisana przed obrysem
+            square(45.0, 55.0),  // wyspa w dziurze
+            square(0.0, 100.0),
+        ])]);
+        let shp = ShapefileData::parse(&bytes).unwrap();
+        assert_eq!(shp.polygons.len(), 2);
+        let inside = |x, y| {
+            shp.polygons
+                .iter()
+                .any(|p| crate::geojson::point_in_polygon(p, x, y))
+        };
+        assert!(inside(10.0, 10.0));
+        assert!(!inside(42.0, 42.0));
+        assert!(inside(50.0, 50.0));
     }
 
     #[test]

@@ -537,8 +537,11 @@ impl ForestApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(120));
             }
             Err(TryRecvError::Disconnected) => {
+                // wątek padł bez wyniku — bez tego pasek zostaje na „w toku”
                 self.busy = false;
                 self.gen_rx = None;
+                self.info = None;
+                self.error = Some(tr(lang, "Generowanie przerwane błędem wewnętrznym. Szczegóły są w konsoli."));
             }
         }
     }
@@ -3649,14 +3652,14 @@ ui.text_edit_singleline(&mut sp.label);
                     });
                 }
                 if let Some(i) = remove {
-                    self.project.species.remove(i);
+                    self.project.remove_species(i);
                     self.species_color_edit = None;
-                    for z in &mut self.project.zones {
-                        z.species_weights.retain(|(si, _)| *si != i);
-                        for (si, _) in z.species_weights.iter_mut() {
-                            if *si > i {
-                                *si -= 1;
-                            }
+                    // wygenerowane obiekty też trzymają indeksy (kolory podglądu)
+                    for o in &mut self.objects {
+                        if o.species_index == i {
+                            o.species_index = usize::MAX;
+                        } else if o.species_index > i && o.species_index != usize::MAX {
+                            o.species_index -= 1;
                         }
                     }
                 }
@@ -4671,8 +4674,8 @@ ui.text_edit_singleline(&mut sp.label);
                                     .speed(1.0)
                                     .clamp_range(1.0..=5000.0),
                             );
-                            let ha =
-                                forest_core::scatter::polygon_area_m2(&a.polygon) / 10_000.0;
+                            let ha = forest_core::scatter::polygon_net_area_m2(&a.polygon, &a.holes)
+                                / 10_000.0;
                             let est = (ha * f64::from(a.density_per_ha)).round() as u64;
                             ui.label(tf(
                                 lang,

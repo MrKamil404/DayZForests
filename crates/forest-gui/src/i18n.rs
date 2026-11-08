@@ -472,6 +472,7 @@ const DICT: &[Entry] = &[
     // --- komunikaty ---
     ("Gotowy.", "Ready.", "Fertig."),
     ("Generowanie w toku...", "Generation in progress...", "Generierung läuft..."),
+    ("Generowanie przerwane błędem wewnętrznym. Szczegóły są w konsoli.", "Generation stopped by an internal error. See the console for details.", "Generierung durch einen internen Fehler abgebrochen. Details in der Konsole."),
     (
         "Wczytaj maskę PNG albo narysuj przynajmniej jeden obszar (poligon).",
         "Load a PNG mask or draw at least one area (polygon).",

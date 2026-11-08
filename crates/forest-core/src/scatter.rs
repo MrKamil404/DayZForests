@@ -206,6 +206,11 @@ pub fn polygon_area_m2(ring: &[[f64; 2]]) -> f64 {
     (sum / 2.0).abs()
 }
 
+/// Pole obrysu pomniejszone o dziury (podstawa celu gęstości).
+pub fn polygon_net_area_m2(ring: &[[f64; 2]], holes: &[Vec<[f64; 2]>]) -> f64 {
+    polygon_area_m2(ring) - holes.iter().map(|h| polygon_area_m2(h)).sum::<f64>()
+}
+
 fn polygon_area(ring: &[[f64; 2]]) -> f64 {
     polygon_area_m2(ring)
 }
@@ -338,7 +343,7 @@ fn polygon_perimeter(ring: &[[f64; 2]]) -> f64 {
     sum
 }
 
-fn bbox_of(ring: &[[f64; 2]]) -> (f64, f64, f64, f64) {
+pub(crate) fn bbox_of(ring: &[[f64; 2]]) -> (f64, f64, f64, f64) {
     let first = ring.first().copied().unwrap_or([0.0, 0.0]);
     let (mut min_x, mut min_y, mut max_x, mut max_y) = (first[0], first[1], first[0], first[1]);
     for p in ring {
@@ -533,7 +538,11 @@ fn mask_edge_band(
         frontier = next;
     }
 
-    dist.into_iter().collect()
+    // Kandydaci są losowani po indeksie tej listy, a kolejność iteracji HashMap
+    // zmienia się przy każdym uruchomieniu — bez sortowania seed nic by nie znaczył.
+    let mut band: Vec<(u32, u8)> = dist.into_iter().collect();
+    band.sort_unstable_by_key(|(idx, _)| *idx);
+    band
 }
 
 /// Liczba warstw pasa granicznego (strefy o różnej gęstości — wtapianie).
@@ -638,10 +647,10 @@ fn blend_mix_entries(entries: &[&MixEntry]) -> Option<(f32, Vec<(usize, f32)>)> 
     if total_share <= 0.0 || wmap.is_empty() {
         return None;
     }
-    Some((
-        density / total_share,
-        wmap.into_iter().filter(|(_, w)| *w > 0.0).collect(),
-    ))
+    // Kolejność wag decyduje o wyniku `pick_species`, więc musi być stała.
+    let mut weights: Vec<(usize, f32)> = wmap.into_iter().filter(|(_, w)| *w > 0.0).collect();
+    weights.sort_unstable_by_key(|(si, _)| *si);
+    Some((density / total_share, weights))
 }
 
 fn area_color_for_entry(area_cf: Option<&crate::preset::ColorFilter>, e: Option<&MixEntry>) -> (Vec<Rgb8>, u32, bool) {
@@ -796,10 +805,13 @@ fn run_dart(
             grid.entry(world_to_cell(p, cell)).or_default().push(p);
             // Kolejność losowań jak dotąd: yaw, pitch, roll, skala gatunku…
             let yaw = rng.gen_range(0.0..360.0);
-            let pitch =
-                rng.gen_range(-f64::from(sp.tilt_max_deg)..f64::from(sp.tilt_max_deg));
-            let roll =
-                rng.gen_range(-f64::from(sp.tilt_max_deg)..f64::from(sp.tilt_max_deg));
+            // Przechył 0 to poprawne ustawienie, ale daje pusty zakres losowania.
+            let tilt = f64::from(sp.tilt_max_deg);
+            let (pitch, roll) = if tilt > 0.0 {
+                (rng.gen_range(-tilt..tilt), rng.gen_range(-tilt..tilt))
+            } else {
+                (0.0, 0.0)
+            };
             let base_scale =
                 rng.gen_range(f64::from(sp.scale_min)..=f64::from(sp.scale_max));
             // …plus globalny mnożnik skali. Neutralny 1.0..1.0 nie rusza RNG,
@@ -855,6 +867,58 @@ struct Job<'a> {
     cand: Box<dyn FnMut(&mut StdRng) -> Option<(f64, f64)> + 'a>,
 }
 
+/// Pochodzenie obiektów: pozwala przeliczyć statystyki po wycinaniu.
+/// Indeks zadania jest zgodny z `GenStats::per_source`, które rośnie w kolejności
+/// wykonywania — dlatego działa przy dowolnej `generation_order`.
+#[derive(Default)]
+struct JobTrace {
+    /// Równoległe do listy obiektów: indeks zadania, które utworzyło obiekt.
+    object_job: Vec<u32>,
+    job_is_edge: Vec<bool>,
+}
+
+impl JobTrace {
+    fn record_job(&mut self, accepted: usize, is_edge: bool) {
+        let job = self.job_is_edge.len() as u32;
+        self.job_is_edge.push(is_edge);
+        self.object_job.resize(self.object_job.len() + accepted, job);
+    }
+
+    /// Zostawia obiekty spełniające `keep` (w tej samej kolejności) i przelicza statystyki.
+    fn retain_objects(
+        &mut self,
+        objects: &mut Vec<PlacedObject>,
+        stats: &mut GenStats,
+        mut keep: impl FnMut(&PlacedObject) -> bool,
+    ) {
+        let before = objects.len();
+        let mut kept = 0;
+        for i in 0..before {
+            if keep(&objects[i]) {
+                objects.swap(kept, i);
+                self.object_job[kept] = self.object_job[i];
+                kept += 1;
+            }
+        }
+        objects.truncate(kept);
+        self.object_job.truncate(kept);
+
+        stats.removed_cut += before - kept;
+        stats.total = kept;
+        stats.edge_count = 0;
+        stats.per_species.iter_mut().for_each(|(_, c)| *c = 0);
+        stats.per_source.iter_mut().for_each(|(_, c)| *c = 0);
+        for (o, &job) in objects.iter().zip(&self.object_job) {
+            let job = job as usize;
+            stats.per_species[o.species_index].1 += 1;
+            stats.per_source[job].1 += 1;
+            if self.job_is_edge[job] {
+                stats.edge_count += 1;
+            }
+        }
+    }
+}
+
 /// Plan minimalnego odstępu dla celu gęstości (nasycenie RSA ~0.7*A/d^2).
 fn plan_min_dist(spacing: f64, area_m2: f64, target: usize) -> f64 {
     spacing.max(0.05) * (0.7 * area_m2 / target.max(1) as f64).sqrt()
@@ -878,6 +942,22 @@ pub fn generate(
     if let Some(m) = mask {
         if m.width < 2 || m.height < 2 {
             return Err("Maska jest zbyt mała".into());
+        }
+        let mask_used = (project.use_mask_zones && !project.zones.is_empty())
+            || !project.cut_zones.is_empty();
+        if mask_used && m.width != m.height {
+            return Err(format!(
+                "Maska musi być kwadratowa jak mapa — wczytana ma {}x{} px",
+                m.width, m.height
+            ));
+        }
+    }
+    if heightmap.is_none() {
+        if project.elevation_mode == ElevationMode::AbsoluteSampled {
+            return Err("Wysokość absolutna wymaga heightmapy ASC — wczytaj ją albo wybierz tryb względny".into());
+        }
+        if project.min_altitude.is_some() || project.max_altitude.is_some() {
+            return Err("Filtr wysokości wymaga heightmapy ASC — wczytaj ją albo wyłącz limity wysokości".into());
         }
     }
     if project.zones.len() > MAX_ZONES {
@@ -1069,7 +1149,7 @@ pub fn generate(
             if ring.len() < 3 {
                 continue;
             }
-            let area_m2 = polygon_area(ring);
+            let area_m2 = polygon_net_area_m2(ring, &area.holes);
             if area_m2 <= 0.0 {
                 continue;
             }
@@ -1094,6 +1174,11 @@ pub fn generate(
                 (bmax_x + jag_a).min(size),
                 (bmax_y + jag_a).min(size),
             );
+            // Obszar poza mapą: pusty zakres losowania (validate zgłasza to dla
+            // obszarów skonfigurowanych, tu chronimy pozostałe, np. sam miks).
+            if min_x >= max_x || min_y >= max_y {
+                continue;
+            }
             let bbox = (min_x, min_y, max_x, max_y);
             let src_idx = nz + ai;
             let spacing = project.spacing_multiplier;
@@ -1366,6 +1451,9 @@ pub fn generate(
                     (max_x + margin).min(size),
                     (max_y + margin).min(size),
                 );
+                if min_x >= max_x || min_y >= max_y {
+                    continue;
+                }
 
                 // inteligentne generowanie: filtr kolorów podkładu (także dla granicy)
                 let cf_invert: bool = area
@@ -1506,15 +1594,11 @@ pub fn generate(
     let n_jobs_total: usize = jobs_mask.len() + jobs_per_area.iter().map(|v| v.len()).sum::<usize>();
     let span = 1.0 / n_jobs_total.max(1) as f64;
     let rng = &mut StdRng::seed_from_u64(project.seed);
-    // etykiety źródeł do korekty statystyk po wycięciu (pełna lista)
-    let mut all_labels: Vec<(usize, String)> = Vec::new();
-    all_labels.extend(jobs_mask.iter().map(|j| (j.source_index, j.label.clone())));
-    for v in &jobs_per_area { all_labels.extend(v.iter().map(|j| (j.source_index, j.label.clone()))); }
-    let source_labels = all_labels;
+    let mut trace = JobTrace::default();
 
     // helper: uruchom zestaw jobs sekwencyjnie
     let mut next_ji: usize = 0;
-    let mut run_jobs = |jobs: &mut Vec<Job>, grid: &mut HashMap<(i64,i64), Vec<[f32;2]>>, objects: &mut Vec<PlacedObject>, stats: &mut GenStats, next_ji: &mut usize| {
+    let mut run_jobs = |jobs: &mut Vec<Job>, grid: &mut HashMap<(i64,i64), Vec<[f32;2]>>, objects: &mut Vec<PlacedObject>, stats: &mut GenStats, trace: &mut JobTrace, next_ji: &mut usize| {
         for job in jobs.iter_mut() {
             let prev_total = stats.total;
             let accepted = run_dart(
@@ -1537,12 +1621,13 @@ pub fn generate(
                 stats.edge_count += stats.total - prev_total;
             }
             stats.per_source.push((job.label.clone(), accepted));
+            trace.record_job(accepted, job.is_edge);
             *next_ji += 1;
         }
     };
 
     // --- helpers wycinania ---
-    let apply_color_cut = |objects: &mut Vec<PlacedObject>, stats: &mut GenStats| -> Result<(), String> {
+    let apply_color_cut = |objects: &mut Vec<PlacedObject>, stats: &mut GenStats, trace: &mut JobTrace| -> Result<(), String> {
         if project.cut_zones.is_empty() { return Ok(()); }
         let Some(m) = mask else {
             return Err("Projekt ma strefy wycinania po kolorze, ale nie wczytano maski — wycinanie wymaga maski do oceny kolorów.".into());
@@ -1608,51 +1693,24 @@ pub fn generate(
             }
             cut_set.extend(local);
         }
-        let before = objects.len();
-        objects.retain(|o| {
+        trace.retain_objects(objects, stats, |o| {
             let fx=o.x / ps; let fy_top=(size - o.y)/ps;
             if fx < 0.0 || fy_top < 0.0 || fx >= f64::from(m.width) || fy_top >= f64::from(m.height) { return true; }
             let idx=(fy_top as u32)*m.width + (fx as u32);
             !cut_set.contains(&idx)
         });
-        let removed = before - objects.len();
-        stats.removed_cut += removed;
-        stats.total = objects.len();
-        for (_,c) in stats.per_species.iter_mut() { *c=0; }
-        for o in objects.iter() { stats.per_species[o.species_index].1 += 1; }
-        for (_,c) in stats.per_source.iter_mut() { *c=0; }
-        for o in objects.iter() {
-            if let Some(pos)=source_labels.iter().position(|(si,_)| *si==o.zone_index) {
-                stats.per_source[pos].1 += 1;
-            }
-        }
         Ok(())
-    };
-    let apply_polygon_cut = |objects: &mut Vec<PlacedObject>, stats: &mut GenStats, poly: &Polygon| {
-        let before = objects.len();
-        objects.retain(|o| !point_in_polygon(poly, o.x, o.y));
-        let removed = before - objects.len();
-        stats.removed_cut += removed;
-        stats.total = objects.len();
-        for (_,c) in stats.per_species.iter_mut() { *c=0; }
-        for o in objects.iter() { stats.per_species[o.species_index].1 += 1; }
-        for (_,c) in stats.per_source.iter_mut() { *c=0; }
-        for o in objects.iter() {
-            if let Some(pos)=source_labels.iter().position(|(si,_)| *si==o.zone_index) {
-                stats.per_source[pos].1 += 1;
-            }
-        }
     };
 
     for step in &order {
         match step {
             GenStep::Mask => {
                 if project.use_mask_zones {
-                    run_jobs(&mut jobs_mask, &mut grid, &mut objects, &mut stats, &mut next_ji);
+                    run_jobs(&mut jobs_mask, &mut grid, &mut objects, &mut stats, &mut trace, &mut next_ji);
                 }
             }
             GenStep::Cut => {
-                apply_color_cut(&mut objects, &mut stats)?;
+                apply_color_cut(&mut objects, &mut stats, &mut trace)?;
                 // odbuduj siatkę odstępów – wycięte punkty nie mogą blokować dalszego generowania
                 grid.clear();
                 for o in &objects {
@@ -1668,7 +1726,9 @@ pub fn generate(
                 if !area.enabled || !project.use_areas { continue; }
                 if area.cutting {
                     if let Some(poly) = &cutting_polys_by_idx[i] {
-                        apply_polygon_cut(&mut objects, &mut stats, poly);
+                        trace.retain_objects(&mut objects, &mut stats, |o| {
+                            !point_in_polygon(poly, o.x, o.y)
+                        });
                         grid.clear();
                         for o in &objects {
                             let p = [o.x as f32, o.y as f32];
@@ -1677,14 +1737,14 @@ pub fn generate(
                         progress(next_ji as f64 * span);
                     }
                 } else {
-                    run_jobs(&mut jobs_per_area[i], &mut grid, &mut objects, &mut stats, &mut next_ji);
+                    run_jobs(&mut jobs_per_area[i], &mut grid, &mut objects, &mut stats, &mut trace, &mut next_ji);
                 }
             }
             GenStep::Areas => {
                 // legacy fallback — wygeneruj wszystkie obszary po kolei
                 if project.use_areas {
                     for v in &mut jobs_per_area {
-                        run_jobs(v, &mut grid, &mut objects, &mut stats, &mut next_ji);
+                        run_jobs(v, &mut grid, &mut objects, &mut stats, &mut trace, &mut next_ji);
                     }
                 }
             }
@@ -1808,7 +1868,7 @@ fn clearing_threshold(strength: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::preset::{AreaDef, EdgeSettings, ZoneDef};
+    use crate::preset::{AreaDef, EdgeSettings, GenStep, ZoneDef};
     use crate::species::SpeciesDef;
 
     fn two_species() -> Vec<SpeciesDef> {
@@ -2084,6 +2144,197 @@ mod tests {
         let green = Rgb8([0, 200, 0]);
         let proj = zone_project(&[green]);
         assert!(generate(&proj, None, None, None, None, &|_| {}).is_err());
+    }
+
+    // --- regresje: awarie i błędne wyniki -----------------------------------
+
+    fn sharp_project() -> ForestProject {
+        let mut p = zone_project(&[]);
+        p.edges.jagged_m = 0.0;
+        p.edges.blend_inside_m = 0.0;
+        p.edges.species_weights = vec![(0, 1.0), (1, 1.0)];
+        p
+    }
+
+    fn sharp_area(label: &str, ring: Vec<[f64; 2]>, density: f32) -> AreaDef {
+        AreaDef {
+            label: label.into(),
+            density_per_ha: density,
+            species_weights: vec![(0, 1.0), (1, 1.0)],
+            polygon: ring,
+            ..Default::default()
+        }
+    }
+
+    fn cutting_area(ring: Vec<[f64; 2]>) -> AreaDef {
+        AreaDef {
+            label: "cut".into(),
+            polygon: ring,
+            cutting: true,
+            ..Default::default()
+        }
+    }
+
+    fn assert_same(a: &[PlacedObject], b: &[PlacedObject]) {
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(b) {
+            assert_eq!((x.x, x.y, x.species_index), (y.x, y.y, y.species_index));
+        }
+    }
+
+    #[test]
+    fn area_outside_map_is_reported_not_panic() {
+        let mut p = sharp_project();
+        p.areas.push(sharp_area("Daleko", square_ring(2000.0, 2000.0, 2100.0, 2100.0), 100.0));
+        let err = generate(&p, None, None, None, None, &|_| {}).unwrap_err();
+        assert!(err.contains("poza mapą"), "{err}");
+    }
+
+    #[test]
+    fn unconfigured_mix_area_outside_map_is_skipped() {
+        let mut p = sharp_project();
+        p.edges.enabled = true;
+        p.areas.push(sharp_area("Las", square_ring(100.0, 100.0, 300.0, 300.0), 100.0));
+        p.areas.push(AreaDef {
+            label: "Sam miks".into(),
+            polygon: square_ring(2000.0, 2000.0, 2100.0, 2100.0),
+            mix_spatial: true,
+            preset_mix: vec![MixEntry {
+                name: "m".into(),
+                density_per_ha: 100.0,
+                species_weights: vec![(0, 1.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (objs, _) = generate(&p, None, None, None, None, &|_| {}).unwrap();
+        assert!(!objs.is_empty());
+        assert!(objs.iter().all(|o| o.x < 1000.0 && o.y < 1000.0));
+    }
+
+    #[test]
+    fn zero_tilt_places_upright_objects() {
+        let mut p = sharp_project();
+        p.species[0].tilt_max_deg = 0.0;
+        p.species[1].tilt_max_deg = 0.0;
+        p.areas.push(sharp_area("Las", square_ring(100.0, 100.0, 300.0, 300.0), 100.0));
+        let (objs, _) = generate(&p, None, None, None, None, &|_| {}).unwrap();
+        assert!(!objs.is_empty());
+        assert!(objs.iter().all(|o| o.pitch == 0.0 && o.roll == 0.0));
+    }
+
+    #[test]
+    fn cut_before_later_sources_keeps_stats_valid() {
+        // regresja: indeks spoza per_source, gdy wycinanie szło przed maską
+        let green = Rgb8([0, 200, 0]);
+        let mut p = sharp_project();
+        p.zones = zone_project(&[green]).zones;
+        p.areas.push(sharp_area("Las", square_ring(100.0, 100.0, 400.0, 400.0), 100.0));
+        p.areas.push(cutting_area(square_ring(200.0, 200.0, 300.0, 300.0)));
+        p.generation_order = vec![GenStep::Area(0), GenStep::Area(1), GenStep::Mask, GenStep::Cut];
+        let mask = mask_with_rect(100, 100, (0, 0, 100, 100), green);
+        let (objs, stats) = generate(&p, Some(&mask), None, None, None, &|_| {}).unwrap();
+        assert_eq!(stats.per_source.iter().map(|(_, c)| c).sum::<usize>(), objs.len());
+        assert!(stats.removed_cut > 0);
+    }
+
+    #[test]
+    fn stats_after_cut_keep_labels_with_reordered_areas() {
+        let mut p = sharp_project();
+        p.areas.push(sharp_area("A", square_ring(100.0, 100.0, 300.0, 300.0), 100.0));
+        p.areas.push(sharp_area("B", square_ring(500.0, 500.0, 700.0, 700.0), 300.0));
+        p.areas.push(cutting_area(square_ring(900.0, 900.0, 950.0, 950.0)));
+        p.generation_order = vec![GenStep::Area(1), GenStep::Area(0), GenStep::Area(2)];
+        let (_, stats) = generate(&p, None, None, None, None, &|_| {}).unwrap();
+        assert_eq!(stats.per_source, vec![("B".to_string(), 1200), ("A".to_string(), 400)]);
+    }
+
+    #[test]
+    fn cut_updates_edge_count() {
+        let green = Rgb8([0, 200, 0]);
+        let mut p = sharp_project();
+        p.zones = zone_project(&[green]).zones;
+        p.edges.enabled = true;
+        p.areas.push(cutting_area(square_ring(0.0, 0.0, 1000.0, 1000.0)));
+        p.generation_order = vec![GenStep::Mask, GenStep::Area(0), GenStep::Cut];
+        let mask = mask_with_rect(100, 100, (10, 10, 80, 80), green);
+        let (objs, stats) = generate(&p, Some(&mask), None, None, None, &|_| {}).unwrap();
+        assert!(objs.is_empty());
+        assert_eq!((stats.total, stats.edge_count), (0, 0));
+    }
+
+    #[test]
+    fn mask_edge_band_is_deterministic() {
+        // regresja: kolejność HashMap zmieniała pozycje obiektów pasa
+        let green = Rgb8([0, 200, 0]);
+        let mut p = sharp_project();
+        p.zones = zone_project(&[green]).zones;
+        p.edges.enabled = true;
+        let mask = mask_with_rect(100, 100, (10, 10, 80, 80), green);
+        let (first, _) = generate(&p, Some(&mask), None, None, None, &|_| {}).unwrap();
+        for _ in 0..4 {
+            let (next, _) = generate(&p, Some(&mask), None, None, None, &|_| {}).unwrap();
+            assert_same(&first, &next);
+        }
+    }
+
+    #[test]
+    fn edge_preset_mix_is_deterministic() {
+        // regresja: kolejność wag z HashMap zmieniała wylosowane gatunki
+        let mut p = sharp_project();
+        p.areas.push(sharp_area("Las", square_ring(100.0, 100.0, 800.0, 800.0), 50.0));
+        p.edges.enabled = true;
+        p.edges.species_weights.clear();
+        p.edges.preset_mix = (0..2)
+            .map(|si| MixEntry {
+                name: format!("m{si}"),
+                density_per_ha: 200.0,
+                species_weights: vec![(si, 1.0)],
+                ..Default::default()
+            })
+            .collect();
+        let (first, _) = generate(&p, None, None, None, None, &|_| {}).unwrap();
+        for _ in 0..12 {
+            let (next, _) = generate(&p, None, None, None, None, &|_| {}).unwrap();
+            assert_same(&first, &next);
+        }
+    }
+
+    #[test]
+    fn holes_reduce_density_target() {
+        let hole = square_ring(200.0, 200.0, 400.0, 400.0);
+        let mut area = sharp_area("Las", square_ring(100.0, 100.0, 500.0, 500.0), 100.0);
+        area.holes.push(hole.clone());
+        let mut p = sharp_project();
+        p.areas.push(area);
+        let (objs, stats) = generate(&p, None, None, None, None, &|_| {}).unwrap();
+        // (16 ha - 4 ha) * 100/ha
+        assert_eq!(stats.total, 1200);
+        let hole_poly = Polygon { rings: vec![hole] };
+        assert!(objs.iter().all(|o| !point_in_polygon(&hole_poly, o.x, o.y)));
+    }
+
+    #[test]
+    fn non_square_mask_is_rejected_when_used() {
+        let green = Rgb8([0, 200, 0]);
+        let proj = zone_project(&[green]);
+        let mask = mask_with_rect(100, 50, (0, 0, 100, 50), green);
+        let err = generate(&proj, Some(&mask), None, None, None, &|_| {}).err().unwrap();
+        assert!(err.contains("100x50"), "{err}");
+    }
+
+    #[test]
+    fn height_dependent_settings_require_heightmap() {
+        let mut p = sharp_project();
+        p.areas.push(sharp_area("Las", square_ring(100.0, 100.0, 300.0, 300.0), 100.0));
+        p.elevation_mode = ElevationMode::AbsoluteSampled;
+        assert!(generate(&p, None, None, None, None, &|_| {}).is_err());
+        p.elevation_mode = ElevationMode::RelativeZero;
+        p.max_altitude = Some(100.0);
+        assert!(generate(&p, None, None, None, None, &|_| {}).is_err());
+        p.max_altitude = None;
+        p.max_slope_deg = Some(35.0); // domyślne ustawienie nie może blokować
+        assert!(generate(&p, None, None, None, None, &|_| {}).is_ok());
     }
 
     // --- obszary (poligony) ------------------------------------------------

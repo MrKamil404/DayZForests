@@ -171,7 +171,7 @@ pub fn point_in_polygon(poly: &Polygon, x: f64, y: f64) -> bool {
     true
 }
 
-fn ring_contains(ring: &[[f64; 2]], x: f64, y: f64) -> bool {
+pub(crate) fn ring_contains(ring: &[[f64; 2]], x: f64, y: f64) -> bool {
     let n = ring.len();
     let mut inside = false;
     let mut j = n - 1;

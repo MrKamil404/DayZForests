@@ -558,6 +558,44 @@ impl ForestProject {
         n
     }
 
+    /// Usuwa gatunek i przesuwa wszystkie odwołania do niego (strefy, obszary,
+    /// miksy presetów, granice), żeby wyższe indeksy nadal wskazywały te same gatunki.
+    pub fn remove_species(&mut self, removed: usize) {
+        fn remap(weights: &mut Vec<(usize, f32)>, removed: usize) {
+            weights.retain(|(i, _)| *i != removed);
+            for (i, _) in weights.iter_mut() {
+                if *i > removed {
+                    *i -= 1;
+                }
+            }
+        }
+        fn remap_mix(mix: &mut [MixEntry], removed: usize) {
+            for m in mix {
+                remap(&mut m.species_weights, removed);
+            }
+        }
+        fn remap_edges(e: &mut EdgeSettings, removed: usize) {
+            remap(&mut e.species_weights, removed);
+            remap_mix(&mut e.preset_mix, removed);
+        }
+
+        if removed >= self.species.len() {
+            return;
+        }
+        self.species.remove(removed);
+        for z in &mut self.zones {
+            remap(&mut z.species_weights, removed);
+        }
+        for a in &mut self.areas {
+            remap(&mut a.species_weights, removed);
+            remap_mix(&mut a.preset_mix, removed);
+            if let Some(e) = a.edges.as_mut() {
+                remap_edges(e, removed);
+            }
+        }
+        remap_edges(&mut self.edges, removed);
+    }
+
     /// Usuwa z stref/obszarów odwołania do nieistniejących gatunków.
     pub fn sanitize(&mut self) {
         // Globalny zakres skali: przytnij do sensownych granic i napraw kolejność.
@@ -565,6 +603,11 @@ impl ForestProject {
         self.scale_max = self.scale_max.clamp(0.1, 5.0);
         if self.scale_min > self.scale_max {
             std::mem::swap(&mut self.scale_min, &mut self.scale_max);
+        }
+        for s in &mut self.species {
+            if s.scale_min > s.scale_max {
+                std::mem::swap(&mut s.scale_min, &mut s.scale_max);
+            }
         }
         let n = self.species.len();
         for z in &mut self.zones {
@@ -705,6 +748,14 @@ impl ForestProject {
         if self.scale_min > self.scale_max {
             return Err("Zakres skali: minimum nie może być większe od maksimum".into());
         }
+        for s in &self.species {
+            if s.scale_min > s.scale_max {
+                return Err(format!(
+                    "Gatunek '{}': minimalna skala nie może być większa od maksymalnej",
+                    s.label
+                ));
+            }
+        }
         for (zi, z) in self.zones.iter().enumerate() {
             if z.density_per_ha <= 0.0 {
                 return Err(format!("Strefa {}: gęstość musi być > 0", zi + 1));
@@ -767,6 +818,14 @@ impl ForestProject {
                 if !pt[0].is_finite() || !pt[1].is_finite() {
                     return Err(format!("Obszar {}: punkt {pi} ma nieprawidłowe współrzędne", ai + 1));
                 }
+            }
+            let (min_x, min_y, max_x, max_y) = crate::scatter::bbox_of(&a.polygon);
+            if max_x <= 0.0 || max_y <= 0.0 || min_x >= self.map_size_m || min_y >= self.map_size_m {
+                return Err(format!(
+                    "Obszar '{}' leży całkowicie poza mapą (0–{:.0} m) — sprawdź układ \
+                     współrzędnych i offset easting albo wyłącz ten obszar.",
+                    a.label, self.map_size_m
+                ));
             }
             if let Some(ix) = crate::scatter::find_self_intersection(&a.polygon) {
                 return Err(format!(
@@ -896,6 +955,64 @@ mod tests {
         });
         p.sanitize();
         assert_eq!(p.zones[0].species_weights, vec![(0, 1.0)]);
+    }
+
+    #[test]
+    fn species_scale_inversion_is_repaired_or_rejected() {
+        let mut p = ForestProject::default();
+        p.zones.push(ZoneDef {
+            species_weights: vec![(0, 1.0)],
+            ..Default::default()
+        });
+        p.species[0].scale_min = 1.5;
+        p.species[0].scale_max = 1.0;
+        assert!(p.validate().unwrap_err().contains("skala"));
+        p.sanitize();
+        assert_eq!((p.species[0].scale_min, p.species[0].scale_max), (1.0, 1.5));
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn remove_species_remaps_every_reference() {
+        let weights = vec![(0, 1.0), (1, 2.0), (2, 3.0)];
+        let expected = vec![(0, 1.0), (1, 3.0)];
+        let mix = vec![MixEntry {
+            species_weights: weights.clone(),
+            ..Default::default()
+        }];
+        let edges = EdgeSettings {
+            species_weights: weights.clone(),
+            preset_mix: mix.clone(),
+            ..Default::default()
+        };
+        let mut p = ForestProject::default();
+        p.zones.push(ZoneDef {
+            species_weights: weights.clone(),
+            ..Default::default()
+        });
+        p.areas.push(AreaDef {
+            species_weights: weights.clone(),
+            preset_mix: mix.clone(),
+            edges: Some(edges.clone()),
+            ..Default::default()
+        });
+        p.edges = edges;
+        let n = p.species.len();
+        let kept_model = p.species[2].model.clone();
+
+        p.remove_species(1);
+
+        assert_eq!(p.species.len(), n - 1);
+        assert_eq!(p.species[1].model, kept_model);
+        assert_eq!(p.zones[0].species_weights, expected);
+        let a = &p.areas[0];
+        assert_eq!(a.species_weights, expected);
+        assert_eq!(a.preset_mix[0].species_weights, expected);
+        let own = a.edges.as_ref().unwrap();
+        assert_eq!(own.species_weights, expected);
+        assert_eq!(own.preset_mix[0].species_weights, expected);
+        assert_eq!(p.edges.species_weights, expected);
+        assert_eq!(p.edges.preset_mix[0].species_weights, expected);
     }
 
     #[test]

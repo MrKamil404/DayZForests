@@ -97,6 +97,14 @@ impl AscHeightmap {
         Self::parse(&text)
     }
 
+    /// Wartości są w f32, a NODATA w f64 — porównanie musi być w precyzji f32,
+    /// inaczej ułamkowe NODATA (np. -9999.9) udają prawdziwą wysokość.
+    #[inline]
+    fn is_nodata(&self, v: f32) -> bool {
+        let nodata = self.nodata as f32;
+        !v.is_finite() || v == nodata || (v - nodata).abs() <= nodata.abs() * f32::EPSILON
+    }
+
     #[inline]
     fn at(&self, col: i64, row: i64) -> Option<f32> {
         if col < 0 || row < 0 || col >= self.ncols as i64 || row >= self.nrows as i64 {
@@ -150,10 +158,8 @@ impl AscHeightmap {
         let h01 = self.at(col, row - 1)?; // lewy-górny
         let h11 = self.at(col + 1, row - 1)?;
 
-        for h in [h00, h10, h01, h11] {
-            if (f64::from(h) - self.nodata).abs() < f64::EPSILON {
-                return None;
-            }
+        if [h00, h10, h01, h11].into_iter().any(|h| self.is_nodata(h)) {
+            return None;
         }
 
         let bottom = h00 + (h10 - h00) * tx as f32;
@@ -177,7 +183,7 @@ impl AscHeightmap {
         let mut mn = f32::INFINITY;
         let mut mx = f32::NEG_INFINITY;
         for &v in &self.values {
-            if (v - self.nodata as f32).abs() < f32::EPSILON {
+            if self.is_nodata(v) {
                 continue;
             }
             mn = mn.min(v);
@@ -267,6 +273,17 @@ mod tests {
         // świat (0,0) powinien czytać komórkę SW
         let h = tb.sample(0.0, 0.0).unwrap();
         assert!((h - 3.0).abs() < 1e-4, "h={h}");
+    }
+
+    #[test]
+    fn fractional_nodata_is_not_a_height() {
+        let hm = AscHeightmap::parse(
+            "ncols 2\nnrows 2\nxllcorner 0\nyllcorner 0\ncellsize 10\nNODATA_value -9999.9\n\
+             -9999.9 -9999.9\n-9999.9 12.5\n",
+        )
+        .unwrap();
+        assert!(hm.sample(10.0, 10.0).is_none());
+        assert_eq!(hm.min_max(), (12.5, 12.5));
     }
 
     #[test]
