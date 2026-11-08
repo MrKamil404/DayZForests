@@ -88,8 +88,21 @@ input paths are relative to it. To regenerate the sample assets, run
    its objects; importing replaces the current generated objects after
    confirmation.
 
-The **Species** panel lets you adjust model names and preview colors, and
-import/export species as JSON. **Forest zones** can also be imported/exported
+The **Asset library** is docked under the map, like a content drawer. The
+**Plants** tab has folders by plant group, a searchable grid of thumbnails, and
+a details panel with an interactive 3D preview of the binarized ODOL `.p3d`
+model and the species settings. Drag with the left button to orbit, with the
+right or middle button to pan, scroll to zoom, and double click to reset the
+view. It scans `P:\DZ\plants*`, so previews need a mounted DayZ work drive;
+thumbnails are cached in `%LOCALAPPDATA%\DayZForests\thumbnails`.
+
+The **Presets** tab shows built-in and user presets with the trees they contain
+and each tree's share. Drag a plant onto zone weights, forest edge species, or a
+preset being edited. Drag a preset onto a zone, area, or edge preset mix, onto
+**Forest zones** to create a zone, or onto **My presets** to copy it. Drop
+targets appear while you drag, so expand the panel you want first.
+
+**Forest zones** can also be imported/exported
 as JSON, while **Areas** can be exported as GeoJSON. Import `layers.cfg` in
 the **Layers** panel, assign layers to species or species groups, and use
 **Export PNG (layers)** for a tree image colored with those layers.
@@ -134,6 +147,15 @@ the generator.
     <td align="center">A more open forest layout across rolling terrain.</td>
   </tr>
 </table>
+
+## Updates
+
+The GUI checks GitHub for a newer release at startup, and on demand from the
+status bar. It can download the new `forest-gui.exe`, replace itself, and
+restart; the previous file stays as `.old` until the next start. A release is
+detected only when its tag is a version such as `v1.2.0` and it includes a
+`forest-gui.exe` asset. Set `DAYZFORESTS_NO_UPDATE_CHECK=1` to skip the automatic
+check.
 
 ## Projects and saved objects
 

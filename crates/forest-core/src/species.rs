@@ -482,9 +482,20 @@ pub fn vanilla_library() -> Vec<SpeciesDef> {
 /// - P:\DZ\plants_sakhal (Sakhal, mrok/zima/jesień).
 /// Błąd, gdy workdrive nie jest zamontowany.
 pub fn game_plant_models() -> Result<std::collections::HashSet<String>, String> {
-    use std::collections::HashSet;
+    Ok(game_plant_files()?.into_iter().map(|f| f.model).collect())
+}
 
-    fn scan_recursive(dir: &str, out: &mut HashSet<String>) -> Result<(), String> {
+/// Plik modelu rośliny znaleziony na dysku roboczym.
+#[derive(Clone, Debug)]
+pub struct PlantFile {
+    /// Nazwa modelu (plik bez `.p3d`).
+    pub model: String,
+    pub path: std::path::PathBuf,
+}
+
+/// Wszystkie pliki modeli roślin z P:\DZ\plants* (zakres jak w `game_plant_models`).
+pub fn game_plant_files() -> Result<Vec<PlantFile>, String> {
+    fn scan_recursive(dir: &str, out: &mut Vec<PlantFile>) -> Result<(), String> {
         let rd = std::fs::read_dir(dir)
             .map_err(|e| format!("Nie mogę otworzyć {dir}: {e}"))?;
         for entry in rd.flatten() {
@@ -498,14 +509,14 @@ pub fn game_plant_models() -> Result<std::collections::HashSet<String>, String> 
             {
                 let low = stem.to_lowercase();
                 if low.starts_with("t_") || low.starts_with("b_") || low.starts_with("d_") {
-                    out.insert(stem);
+                    out.push(PlantFile { model: stem, path });
                 }
             }
         }
         Ok(())
     }
 
-    let mut out = HashSet::new();
+    let mut out = Vec::new();
     let mut any = false;
     // rekurencyjnie — martwe drewno leży też w podkatalogach
     // (tree\cutted_cut, tree\cutted_stump)

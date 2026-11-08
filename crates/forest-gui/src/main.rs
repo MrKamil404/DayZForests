@@ -17,7 +17,10 @@ use forest_core::preset::{ElevationMode, EdgeSettings, ForestProject, ZoneDef};
 use forest_core::species::SpeciesDef;
 use forest_core::scatter::{generate, GenStats, PlacedObject};
 use forest_core::user_presets::{UserPreset, UserPresetLibrary, DEFAULT_PRESETS_FILE};
+mod asset_library;
 pub mod i18n;
+mod preview3d;
+mod update;
 use i18n::{tr, tf, Lang};
 
 fn main() -> eframe::Result<()> {
@@ -36,6 +39,8 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([1024.0, 640.0])
             .with_title("DayZ Forest Generator")
             .with_icon(Arc::new(icon)),
+        // Podgląd 3D w bibliotece assetów rysuje modele z testem głębi.
+        depth_buffer: 24,
         ..Default::default()
     };
     eframe::run_native(
@@ -46,12 +51,21 @@ fn main() -> eframe::Result<()> {
             let prefs = i18n::UiPrefs::load(i18n::PREFS_FILE);
             app.apply_prefs(&prefs);
             app.load_user_presets();
+            app.updater.startup();
             Box::new(app)
         }),
     )
 }
 
 type GenRx = Receiver<Result<(Vec<PlacedObject>, GenStats), String>>;
+
+/// Miejsce, na które upuszczono gatunek z biblioteki.
+enum PlantDropTarget {
+    Zone(usize),
+    GlobalEdge,
+    AreaEdge(usize),
+    UserPreset(usize),
+}
 
 /// Zaimportowany plik TXT oczekujący na potwierdzenie zastąpienia obiektów.
 struct PendingImport {
@@ -120,8 +134,7 @@ struct ForestApp {
     lasso_points: Vec<egui::Pos2>,
     /// Panel Obszary: pokazuj tylko zaznaczone.
     show_only_selected: bool,
-    /// Szukajka: gatunki / obszary.
-    species_search: String,
+    /// Szukajka obszarów.
     area_search: String,
 
     /// Skróty klawiszowe (akcja -> klawisz; None = wyłączony).
@@ -135,8 +148,6 @@ struct ForestApp {
 
     /// Indeks strefy, której kolor jest właśnie edytowany.
     zone_color_edit: Option<usize>,
-    /// Indeks gatunku, którego kolor jest edytowany.
-    species_color_edit: Option<usize>,
     /// Obszar, dla którego pobierane są próbki kolorów z podkładu.
     sampling_area: Option<usize>,
     /// Gdy Some — próbki idą do grupy kolorów tego wpisu miksu (nazwa presetu).
@@ -159,6 +170,11 @@ struct ForestApp {
 
     /// Drag&drop dla listy kolejności generowania (indeks przeciąganego elementu)
     gen_order_drag: Option<usize>,
+
+    library: asset_library::AssetLibrary,
+    updater: update::Updater,
+    /// Upuszczenia wykonywane po narysowaniu paneli (mogą dopisać gatunek do projektu).
+    plant_drops: Vec<(PlantDropTarget, Arc<asset_library::PlantDrag>)>,
 }
 
 /// Znormalizowany podgląd presetu (wbudowanego lub użytkownika).
@@ -218,7 +234,6 @@ impl ForestApp {
             select_lasso: false,
             lasso_points: Vec::new(),
             show_only_selected: false,
-            species_search: String::new(),
             area_search: String::new(),
             shortcuts: default_bindings(),
             show_shortcuts_help: false,
@@ -228,12 +243,14 @@ impl ForestApp {
             sampling_area: None,
             sampling_mix_preset: None,
             area_copy_src: Vec::new(),
-            species_color_edit: None,
             user_presets: Vec::new(),
             preset_edit_open: None,
             presets_dirty: false,
             lang: Lang::Pl,
             gen_order_drag: None,
+            library: Default::default(),
+            updater: Default::default(),
+            plant_drops: Vec::new(),
         }
     }
 
@@ -859,6 +876,120 @@ impl ForestApp {
             path,
         ) {
             Ok(n) => self.info = Some(format!("Zapisano warstwę drzew z kolorami warstw ({n} obiektów, {res} px).")),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn ui_asset_library(&mut self, ctx: &egui::Context) {
+        let histogram = self.histogram.clone();
+        let actions = self.library.show(
+            ctx,
+            self.lang,
+            &mut self.project,
+            histogram.as_ref().map(|h| h.as_slice()),
+            &self.user_presets,
+        );
+        for action in actions {
+            match action {
+                asset_library::LibraryAction::RemoveSpecies(i) => self.remove_species(i),
+                asset_library::LibraryAction::ImportSpecies => self.import_species(),
+                asset_library::LibraryAction::ExportSpecies => self.export_species(),
+                asset_library::LibraryAction::CheckModels => self.check_models(),
+                asset_library::LibraryAction::AddZoneFromPreset(name) => {
+                    self.add_zone_from_preset_name(&name)
+                }
+                asset_library::LibraryAction::CopyPresetToUser(name) => {
+                    self.copy_preset_to_user(&name)
+                }
+            }
+        }
+    }
+
+    fn add_zone_from_preset_name(&mut self, name: &str) {
+        if let Some(snap) = self.all_presets().into_iter().find(|p| p.name == name) {
+            self.add_zone_from_snap(&snap);
+        }
+    }
+
+    /// Edytowalna kopia presetu w „Moich presetach”.
+    fn copy_preset_to_user(&mut self, name: &str) {
+        let copy = match self.user_presets.iter().find(|p| p.name == name) {
+            Some(existing) => {
+                let mut copy = existing.clone();
+                copy.name = format!("{name} kopia");
+                Some(copy)
+            }
+            None => forest_core::species::zone_presets()
+                .iter()
+                .find(|p| p.name == name)
+                .map(UserPreset::from_builtin),
+        };
+        if let Some(copy) = copy {
+            self.info = Some(tf(self.lang, "Skopiowano do Moich presetów: {0}", &[&copy.name]));
+            self.user_presets.push(copy);
+            self.presets_dirty = true;
+        }
+    }
+
+    fn apply_plant_drops(&mut self) {
+        for (target, drop) in std::mem::take(&mut self.plant_drops) {
+            let index = asset_library::species_index_or_add(&mut self.project, &drop.species);
+            let weights = match target {
+                PlantDropTarget::Zone(i) => {
+                    self.project.zones.get_mut(i).map(|z| &mut z.species_weights)
+                }
+                PlantDropTarget::GlobalEdge => Some(&mut self.project.edges.species_weights),
+                PlantDropTarget::AreaEdge(i) => self
+                    .project
+                    .areas
+                    .get_mut(i)
+                    .and_then(|a| a.edges.as_mut())
+                    .map(|e| &mut e.species_weights),
+                PlantDropTarget::UserPreset(i) => {
+                    if let Some(preset) = self.user_presets.get_mut(i) {
+                        let model = &drop.species.model;
+                        if !preset.weights.iter().any(|(m, _)| m.eq_ignore_ascii_case(model)) {
+                            preset.weights.push((model.clone(), 1.0));
+                            self.presets_dirty = true;
+                        }
+                    }
+                    None
+                }
+            };
+            if let Some(weights) = weights {
+                asset_library::add_species_weight(weights, index);
+            }
+        }
+    }
+
+    fn remove_species(&mut self, index: usize) {
+        self.project.remove_species(index);
+        // wygenerowane obiekty też trzymają indeksy (kolory podglądu)
+        for o in &mut self.objects {
+            if o.species_index == index {
+                o.species_index = usize::MAX;
+            } else if o.species_index > index && o.species_index != usize::MAX {
+                o.species_index -= 1;
+            }
+        }
+    }
+
+    fn check_models(&mut self) {
+        match forest_core::species::game_plant_models() {
+            Ok(available) => {
+                let missing =
+                    forest_core::species::missing_in_game(&self.project.species, &available);
+                if missing.is_empty() {
+                    self.info = Some("Wszystkie modele istnieją w grze (P:\\DZ\\plants).".into());
+                    self.error = None;
+                } else {
+                    self.error = Some(format!(
+                        "Brakujące modele (TB odrzuci import): {}",
+                        missing.join(", ")
+                    ));
+                    self.info = None;
+                }
+            }
             Err(e) => self.error = Some(e),
         }
     }
@@ -1722,6 +1853,12 @@ fn ui_mix_rows(
             ));
         }
     });
+    if let Some(drop) = asset_library::preset_drop_zone(ui, tr(lang, "Upuść tutaj preset")) {
+        if !mix.iter().any(|(m, _)| *m == drop.name) {
+            mix.push((drop.name.clone(), 1.0));
+            changed = true;
+        }
+    }
     changed
 }
 
@@ -1928,8 +2065,9 @@ fn ui_edge_settings(
     d: &EdgeSettings,
     species: &[forest_core::species::SpeciesDef],
     presets: &[(String, PSnap)],
-) {
+) -> Option<Arc<asset_library::PlantDrag>> {
     let n_species = species.len();
+    let mut dropped_plant = None;
     setting_bool(
         ui,
         tr(lang, "Włącz pas graniczny (krzewy wzdłuż krawędzi lasu)"),
@@ -2092,6 +2230,9 @@ fn ui_edge_settings(
             lang,
             "Dodaj gatunek do pasa granicznego (startowa waga 1.0)",
         ));
+        if e.enabled {
+            dropped_plant = asset_library::plant_drop_zone(ui, lang);
+        }
         if let Some(i) = picked {
             e.species_weights.push((candidates[i], 1.0));
         }
@@ -2161,6 +2302,19 @@ fn ui_edge_settings(
                 },
             );
         });
+        if e.enabled {
+            if let Some(drop) = asset_library::preset_drop_zone(ui, tr(lang, "Upuść tutaj preset")) {
+                if !e.preset_mix.iter().any(|m| m.name == drop.name) {
+                    e.preset_mix.push(forest_core::preset::MixEntry {
+                        name: drop.name.clone(),
+                        share: 1.0,
+                        spatial: false,
+                        ..Default::default()
+                    });
+                    rebake = true;
+                }
+            }
+        }
         if rebake {
             for m in e.preset_mix.iter_mut() {
                 bake_mix_entry(m, presets, species);
@@ -2190,6 +2344,7 @@ fn ui_edge_settings(
             }
         }
     });
+    dropped_plant
 }
 
 // --- App impl -----------------------------------------------------------------
@@ -2531,11 +2686,16 @@ impl ForestApp {
 }
 
 impl eframe::App for ForestApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.updater.on_exit();
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let lang = self.lang;
 
         self.poll_generation(ctx);
         self.poll_histogram(ctx);
+        self.updater.tick(ctx);
 
         // przechwytywanie nowego klawisza dla edytowanego skrótu
         if let Some(act) = self.rebinding {
@@ -2633,6 +2793,8 @@ impl eframe::App for ForestApp {
                     {
                         self.show_shortcuts_help = true;
                     }
+                    self.updater.bar(ui, lang);
+                    ui.separator();
                     egui::ComboBox::from_id_source("lang_sel")
                         .selected_text(lang.name())
                         .show_ui(ui, |ui| {
@@ -2675,9 +2837,12 @@ impl eframe::App for ForestApp {
             });
         self.ui_toolbar(ctx);
         self.ui_drawing_bar(ctx);
+        self.ui_asset_library(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
             self.ui_canvas(ui);
         });
+        self.apply_plant_drops();
+        self.updater.window(ctx, lang);
 
         // okno pomocy: lista skrótów + edycja przypisań
         if self.show_shortcuts_help {
@@ -2918,6 +3083,14 @@ impl ForestApp {
                         self.select_lasso = true;
                         self.select_drag_start = None;
                     }
+                }
+                ui.separator();
+                if ui
+                    .selectable_label(self.library.open, tr(lang, "Biblioteka assetów"))
+                    .on_hover_text(tr(lang, "Modele roślin z miniaturami i podglądem 3D"))
+                    .clicked()
+                {
+                    self.library.open = !self.library.open;
                 }
                 ui.separator();
                 ui.checkbox(&mut self.show_sat, tr(lang, "Podkład"));
@@ -3320,7 +3493,10 @@ impl ForestApp {
                     .into_iter()
                     .map(|s| (s.name.clone(), s))
                     .collect();
-                ui_edge_settings(ui, self.lang, "G", &mut self.project.edges, &d_edges, &species_snap, &edge_presets);
+                let dropped = ui_edge_settings(ui, self.lang, "G", &mut self.project.edges, &d_edges, &species_snap, &edge_presets);
+                if let Some(drop) = dropped {
+                    self.plant_drops.push((PlantDropTarget::GlobalEdge, drop));
+                }
             });
 
         CollapsingHeader::new(tr(lang, "Filtry i rozrzut"))
@@ -3457,222 +3633,6 @@ impl ForestApp {
             });
 
 
-        CollapsingHeader::new(tr(lang, "Gatunki"))
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(tr(lang, "Sprawdź modele na P:\\"))
-                        .on_hover_text("Porównaj modele z plikami gry (P:\\DZ\\plants). \
-                                        Terrain Builder odrzuci import, gdy jakiegokolwiek \
-                                        brakuje w Template Library.")
-                        .clicked()
-                    {
-                        match forest_core::species::game_plant_models() {
-                            Ok(available) => {
-                                let missing =
-                                    forest_core::species::missing_in_game(&self.project.species, &available);
-                                if missing.is_empty() {
-                                    self.info = Some(
-                                        "Wszystkie modele istnieją w grze (P:\\DZ\\plants).".into(),
-                                    );
-                                    self.error = None;
-                                } else {
-                                    self.error = Some(format!(
-                                        "Brakujące modele (TB odrzuci import): {}",
-                                        missing.join(", ")
-                                    ));
-                                    self.info = None;
-                                }
-                            }
-                            Err(e) => self.error = Some(e),
-                        }
-                    }
-                    ui.small(tr(lang, "TB wymaga wpisu w Template Library dla każdego modelu."));
-                });
-                ui.horizontal(|ui| {
-                    if ui.button(tr(lang, "Import gatunków...")).clicked() {
-                        self.import_species();
-                    }
-                    if ui.button(tr(lang, "Eksport gatunków...")).clicked() {
-                        self.export_species();
-                    }
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.species_search)
-                            .desired_width(170.0)
-                            .hint_text(tr(lang, "Szukaj gatunku / modelu...")),
-                    );
-                });
-                let mut remove: Option<usize> = None;
-                // posortowane indeksy dla poprawnego grupowania (Iglaste/Liściaste/Krzewy + DLC)
-                let mut indices: Vec<usize> = (0..self.project.species.len()).collect();
-                indices.sort_by(|&a, &b| {
-                    let ga = &self.project.species[a].group;
-                    let gb = &self.project.species[b].group;
-                    let order = |g: &str| match g {
-                        "Iglaste" => 0,
-                        "Liściaste" => 1,
-                        "Krzewy" => 2,
-                        "Bliss (lato)" => 3,
-                        "Sakhal (zima/mrok)" => 4,
-                        _ if g.is_empty() => 99,
-                        _ => 50,
-                    };
-                    order(ga)
-                        .cmp(&order(gb))
-                        .then_with(|| ga.cmp(gb))
-                        .then_with(|| self.project.species[a].label.cmp(&self.project.species[b].label))
-                });
-                // filtr szukajki: etykieta albo model
-                let q_sp = self.species_search.trim().to_lowercase();
-                if !q_sp.is_empty() {
-                    indices.retain(|&i| {
-                        let s = &self.project.species[i];
-                        s.label.to_lowercase().contains(&q_sp)
-                            || s.model.to_lowercase().contains(&q_sp)
-                    });
-                }
-                let mut last_group = String::new();
-                for idx in indices {
-                    let i = idx;
-                    let sp = &mut self.project.species[idx];
-                    // nagłówek grupy (puste pole grupy -> "Inne")
-                    let group_label = if sp.group.is_empty() {
-                        tr(lang, "Inne")
-                    } else {
-                        tr(lang, &sp.group)
-                    };
-                    if group_label != last_group {
-                        ui.separator();
-                        ui.strong(group_label.clone());
-                        last_group = group_label;
-                    }
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            let c = sp.effective_color(i);
-                            let (_r, resp) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter_at(resp.rect).circle_filled(resp.rect.center(), 4.0, Color32::from_rgb(c[0], c[1], c[2]));
-ui.text_edit_singleline(&mut sp.label);
-                            // kolor: własny (picker) lub z maski
-                            if ui
-                                .add(egui::Button::new("🎨").min_size(Vec2::splat(20.0)))
-                                .on_hover_text("Kolor gatunku (własny lub z maski)")
-                                .clicked()
-                            {
-                                self.species_color_edit = if self.species_color_edit == Some(i) {
-                                    None
-                                } else {
-                                    Some(i)
-                                };
-                            }
-                            if ui.button("✖").on_hover_text("Usuń gatunek").clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                        if self.species_color_edit == Some(i) {
-                            ui.indent(format!("spcol{i}"), |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.small("Kolor własny:");
-                                    let mut rgb = sp.color.unwrap_or(Rgb8([255, 255, 255]));
-                                    if ui.color_edit_button_srgb(&mut rgb.0).changed() {
-                                        sp.color = Some(rgb);
-                                    }
-                                });
-                                ui.small("Kolor z maski:");
-                                match &self.histogram {
-                                    None => {
-                                        ui.small(tr(lang, "Analizuję kolory maski..."));
-                                        ui.ctx().request_repaint_after(
-                                            std::time::Duration::from_millis(150),
-                                        );
-                                    }
-                                    Some(hist) => {
-                                        ScrollArea::vertical()
-                                            .max_height(150.0)
-                                            .id_source(format!("spcol_list{i}"))
-                                            .show(ui, |ui| {
-                                                for (c, n) in hist.iter().take(24) {
-                                                    let cc = c.0;
-                                                    ui.horizontal(|ui| {
-                                                        let (_rect, resp) = ui
-                                                            .allocate_exact_size(
-                                                                Vec2::splat(18.0),
-                                                                Sense::click(),
-                                                            );
-                                                        ui.painter_at(resp.rect).rect_filled(
-                                                            resp.rect,
-                                                            2.0,
-                                                            Color32::from_rgb(
-                                                                cc[0], cc[1], cc[2],
-                                                            ),
-                                                        );
-                                                        ui.monospace(format!(
-                                                            "#{:02X}{:02X}{:02X}",
-                                                            cc[0], cc[1], cc[2]
-                                                        ));
-                                                        ui.weak(format!("{n}"));
-                                                        if ui
-                                                            .button(tr(lang, "+ Użyj"))
-                                                            .on_hover_text(
-                                                                "Ustaw kolor gatunku",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            sp.color = Some(*c);
-                                                        }
-                                                    });
-                                                }
-                                            });
-                                    }
-                                }
-                                if ui.small_button("⟲ auto").clicked() {
-                                    sp.color = None;
-                                }
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label("Model TB:");
-                            ui.text_edit_singleline(&mut sp.model);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Grupa:");
-                            ui.text_edit_singleline(&mut sp.group);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Skala:");
-                            ui.add(egui::DragValue::new(&mut sp.scale_min).speed(0.01).clamp_range(0.1..=5.0));
-                            ui.label("..");
-                            ui.add(egui::DragValue::new(&mut sp.scale_max).speed(0.01).clamp_range(0.1..=5.0));
-                            ui.label("Przechył [°]:");
-                            ui.add(egui::DragValue::new(&mut sp.tilt_max_deg).speed(0.1).clamp_range(0.0..=45.0));
-                        });
-                    });
-                }
-                if let Some(i) = remove {
-                    self.project.remove_species(i);
-                    self.species_color_edit = None;
-                    // wygenerowane obiekty też trzymają indeksy (kolory podglądu)
-                    for o in &mut self.objects {
-                        if o.species_index == i {
-                            o.species_index = usize::MAX;
-                        } else if o.species_index > i && o.species_index != usize::MAX {
-                            o.species_index -= 1;
-                        }
-                    }
-                }
-                if ui.button("+ Dodaj gatunek").clicked() {
-                    self.project
-                        .species
-                        .push(forest_core::species::SpeciesDef::new("Nowy", "model_1f", 0.9, 1.1));
-                    for z in &mut self.project.zones {
-                        z.species_weights.push((self.project.species.len() - 1, 1.0));
-                    }
-                }
-            });
-
         // Warstwy (layers.cfg)
         CollapsingHeader::new(tr(lang, "Warstwy (layers.cfg)"))
             .default_open(false)
@@ -3805,6 +3765,11 @@ ui.text_edit_singleline(&mut sp.label);
             .show(ui, |ui| {
                 // --- presety roślinności (pogrupowane) ----------------------
                 ui.small(tr(lang, "Dodaj strefę z presetu (+ kopiuje do \"Moje presety\"):"));
+                if let Some(drop) =
+                    asset_library::preset_drop_zone(ui, tr(lang, "Upuść preset, aby dodać strefę"))
+                {
+                    self.add_zone_from_preset_name(&drop.name);
+                }
                 ui.add(
                     egui::TextEdit::singleline(&mut self.zone_preset_search)
                         .hint_text(tr(lang, "Szukaj presetu..."))
@@ -4028,6 +3993,9 @@ ui.text_edit_singleline(&mut sp.label);
                             });
                         }
                         let _ = changed;
+                        if let Some(drop) = asset_library::plant_drop_zone(ui, lang) {
+                            self.plant_drops.push((PlantDropTarget::Zone(zi), drop));
+                        }
                     });
                     ui.separator();
                 }
@@ -4197,6 +4165,12 @@ ui.text_edit_singleline(&mut sp.label);
         CollapsingHeader::new(tr(lang, "Moje presety"))
             .default_open(false)
             .show(ui, |ui| {
+                if let Some(drop) = asset_library::preset_drop_zone(
+                    ui,
+                    tr(lang, "Upuść preset, aby skopiować go tutaj"),
+                ) {
+                    self.copy_preset_to_user(&drop.name);
+                }
                 ui.horizontal(|ui| {
                     if ui.button(tr(lang, "+ Nowy pusty preset")).clicked() {
                         self.user_presets.push(UserPreset {
@@ -4413,6 +4387,9 @@ ui.text_edit_singleline(&mut sp.label);
                                     ));
                                     edited = true;
                                 }
+                            }
+                            if let Some(drop) = asset_library::plant_drop_zone(ui, lang) {
+                                self.plant_drops.push((PlantDropTarget::UserPreset(i), drop));
                             }
                             if p.weights.is_empty() {
                                 ui.colored_label(
@@ -4905,6 +4882,21 @@ ui.text_edit_singleline(&mut sp.label);
                                     ));
                                 }
                             });
+                            if let Some(drop) =
+                                asset_library::preset_drop_zone(ui, tr(lang, "Upuść tutaj preset"))
+                            {
+                                if !a.preset_mix.iter().any(|e| e.name == drop.name) {
+                                    let mut e = forest_core::preset::MixEntry {
+                                        name: drop.name.clone(),
+                                        share: 1.0,
+                                        spatial: true,
+                                        ..Default::default()
+                                    };
+                                    bake_mix_entry(&mut e, &preset_list_a, &species_snap_a);
+                                    a.preset_mix.push(e);
+                                    changed = true;
+                                }
+                            }
 
                             if changed {
                                 let pairs = mix_pairs(&a.preset_mix);
@@ -5047,7 +5039,7 @@ ui.text_edit_singleline(&mut sp.label);
                                 })
                                 .show(ui, |ui| {
                                     ui.small("⟲ przywraca wartości z globalnej granicy");
-                                    ui_edge_settings(
+                                    let dropped = ui_edge_settings(
                                         ui,
                                         self.lang,
                                         &format!("A{ai}"),
@@ -5056,6 +5048,9 @@ ui.text_edit_singleline(&mut sp.label);
                                         &species_snap_a,
                                         &preset_list_a,
                                     );
+                                    if let Some(drop) = dropped {
+                                        self.plant_drops.push((PlantDropTarget::AreaEdge(ai), drop));
+                                    }
                                 });
                             }
                             None => {
